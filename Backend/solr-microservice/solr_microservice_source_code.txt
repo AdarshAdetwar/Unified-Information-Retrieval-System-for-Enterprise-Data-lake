@@ -1,0 +1,334 @@
+================================================================================
+SOLR MICROSERVICE - COMPLETE SOURCE CODE
+================================================================================
+
+================================================================================
+1. MAIN APPLICATION CLASS
+================================================================================
+File: src/main/java/com/example/solr/SolrMicroserviceApplication.java
+--------------------------------------------------------------------------------
+package com.example.solr;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.netflix.eureka.EnableEurekaClient;
+import org.springframework.context.annotation.Bean;
+import org.springframework.web.servlet.config.annotation.CorsRegistry;
+import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
+
+
+@SpringBootApplication
+@EnableEurekaClient
+public class SolrMicroserviceApplication {
+
+	public static void main(String[] args) {
+		SpringApplication.run(SolrMicroserviceApplication.class, args);
+	}
+
+	@Bean
+	public WebMvcConfigurer corsConfigurer() {
+		return new WebMvcConfigurer() {
+			@Override
+			public void addCorsMappings(CorsRegistry registry) {
+				registry.addMapping("/**")
+						.allowedOrigins("*")  // 👈 Allow requests from any origin (useful during local dev)
+						.allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
+						.allowedHeaders("*");
+			}
+		};
+	}
+}
+
+================================================================================
+2. CONFIGURATION CLASSES
+================================================================================
+File: src/main/java/com/example/solr/config/SolrConfig.java
+--------------------------------------------------------------------------------
+package com.example.solr.config;
+
+import org.apache.solr.client.solrj.SolrClient;
+import org.apache.solr.client.solrj.impl.Http2SolrClient;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+@Configuration
+public class SolrConfig {
+    @Bean
+    public SolrClient solrClient() {
+        return new Http2SolrClient.Builder("http://localhost:8983/solr").build();
+    }
+}
+
+================================================================================
+3. CONTROLLER CLASSES
+================================================================================
+File: src/main/java/com/example/solr/controller/SolrController.java
+--------------------------------------------------------------------------------
+package com.example.solr.controller;
+
+import com.example.solr.service.SolrService;
+import com.example.solr.model.SolrDocument;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.util.List;
+import java.util.concurrent.ExecutionException;
+
+@RestController
+@RequestMapping("/api")
+public class SolrController {
+
+    @Autowired
+    private SolrService solrService;
+
+    @GetMapping("/search")
+    public ResponseEntity<List<SolrDocument>> search(
+            @RequestParam String query,
+            @RequestParam(required = false) String cores) {
+        try {
+            List<String> coreList = cores != null ? List.of(cores.split(",")) : 
+                List.of("movies", "news", "reddit", "telegram_core");
+            List<SolrDocument> results = solrService.searchAllCores(query, coreList).get();
+            return ResponseEntity.ok(results);
+        } catch (InterruptedException | ExecutionException e) {
+            return ResponseEntity.status(500).body(null);
+        }
+    }
+}
+
+================================================================================
+4. MODEL CLASSES
+================================================================================
+File: src/main/java/com/example/solr/model/SolrDocument.java
+--------------------------------------------------------------------------------
+package com.example.solr.model;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+import org.apache.solr.client.solrj.beans.Field;
+
+import java.util.Date;
+import java.util.List;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+public class SolrDocument {
+    @Field("id")
+    private String id;
+
+    @Field("title_txt")
+    private List<String> title;
+
+    @Field("url_s")
+    private String url;
+
+    @Field("timestamp_dt")
+    private Date timestamp;
+
+    @Field("_version_")
+    private Long version;
+
+    @Field("genre_txt")
+    private List<String> genre;
+
+    @Field("plot_txt")
+    private List<String> plot;
+
+    @Field("actors_txt")
+    private List<String> actors;
+
+    @Field("summary_txt")
+    private List<String> summary;
+
+    @Field("author_s")
+    private String author;
+
+    @Field("score_i")
+    private Integer score;
+
+    @Field("date_dt")
+    private Date date;
+
+    @Field("sender_s")
+    private String sender;
+
+    @Field("source_s")
+    private String source;
+
+    @Field("text_txt")
+    private List<String> text;
+}
+
+================================================================================
+5. SERVICE CLASSES
+================================================================================
+File: src/main/java/com/example/solr/service/SolrService.java
+--------------------------------------------------------------------------------
+package com.example.solr.service;
+
+import com.example.solr.model.SolrDocument;
+import org.apache.solr.client.solrj.SolrClient;
+import org.apache.solr.client.solrj.SolrQuery;
+import org.apache.solr.client.solrj.response.QueryResponse;
+import org.apache.solr.common.SolrDocumentList;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Date;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+@Service
+public class SolrService {
+
+    @Autowired
+    private SolrClient solrClient;
+
+    /**
+     * Search a single Solr core asynchronously
+     */
+    public CompletableFuture<List<SolrDocument>> searchCoreAsync(String core, String query) {
+        return CompletableFuture.supplyAsync(() -> {
+            List<SolrDocument> documents = new ArrayList<>();
+            try {
+                long start = System.currentTimeMillis();
+                System.out.println("Querying core: " + core + " with query: " + query);
+
+                // ✅ Contains search (*query*) so "UK" matches "This is the UK"
+                String solrQueryStr = "*" + query + "*";
+
+                SolrQuery solrQuery = new SolrQuery();
+                solrQuery.setQuery("(title_txt:" + solrQueryStr + ") OR (text_txt:" + solrQueryStr + ")");
+
+                // ⚡ Limit results for speed
+                solrQuery.setRows(100);   // fetch up to 100 per core
+
+                // ⚡ Fetch only needed fields
+                solrQuery.addField("id,title_txt,text_txt,url_s,timestamp_dt,genre_txt,plot_txt,actors_txt," +
+                                   "summary_txt,author_s,score_i,date_dt,sender_s");
+
+                QueryResponse response = solrClient.query(core, solrQuery);
+                SolrDocumentList results = response.getResults();
+
+                long elapsed = System.currentTimeMillis() - start;
+                System.out.println("Found " + results.getNumFound() + " docs in core " + core + " (query took " + elapsed + " ms)");
+
+                for (org.apache.solr.common.SolrDocument doc : results) {
+                    SolrDocument solrDoc = new SolrDocument();
+                    solrDoc.setId(getStringField(doc, "id"));
+                    solrDoc.setTitle(getListField(doc, "title_txt", getListField(doc, "text_txt", new ArrayList<>())));
+                    solrDoc.setUrl(getStringField(doc, "url_s"));
+                    solrDoc.setTimestamp((Date) getField(doc, "timestamp_dt"));
+                    solrDoc.setGenre(getListField(doc, "genre_txt", null));
+                    solrDoc.setPlot(getListField(doc, "plot_txt", null));
+                    solrDoc.setActors(getListField(doc, "actors_txt", null));
+                    solrDoc.setSummary(getListField(doc, "summary_txt", null));
+                    solrDoc.setAuthor(getStringField(doc, "author_s"));
+
+                    // ✅ Safe score casting
+                    Object scoreVal = getField(doc, "score_i");
+                    solrDoc.setScore(scoreVal != null ? Integer.parseInt(scoreVal.toString()) : null);
+
+                    solrDoc.setDate((Date) getField(doc, "date_dt"));
+                    solrDoc.setSender(getStringField(doc, "sender_s"));
+
+                    // ✅ Set source as core name
+                    solrDoc.setSource(core);
+
+                    solrDoc.setText(getListField(doc, "text_txt", null));
+                    documents.add(solrDoc);
+                }
+            } catch (Exception e) {
+                System.out.println("Error querying core " + core + ": " + e.getMessage());
+                e.printStackTrace();
+            }
+            return documents;
+        });
+    }
+
+    /**
+     * Search across multiple cores asynchronously
+     */
+    public CompletableFuture<List<SolrDocument>> searchAllCores(String query, List<String> cores) {
+        List<CompletableFuture<List<SolrDocument>>> futures = new ArrayList<>();
+
+        for (String core : cores) {
+            futures.add(searchCoreAsync(core, query));
+        }
+
+        return CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+                .thenApply(v -> {
+                    List<SolrDocument> allResults = new ArrayList<>();
+                    for (CompletableFuture<List<SolrDocument>> future : futures) {
+                        try {
+                            allResults.addAll(future.get());
+                        } catch (Exception e) {
+                            System.out.println("Error combining results: " + e.getMessage());
+                            e.printStackTrace();
+                        }
+                    }
+                    return allResults;
+                });
+    }
+
+    // ===== Helper methods =====
+    private Object getField(org.apache.solr.common.SolrDocument doc, String fieldName) {
+        return doc.getFieldValue(fieldName) != null ? doc.getFieldValue(fieldName) : null;
+    }
+
+    private String getStringField(org.apache.solr.common.SolrDocument doc, String fieldName) {
+        Object value = getField(doc, fieldName);
+        return value != null ? value.toString() : "";
+    }
+
+    private List<String> getListField(org.apache.solr.common.SolrDocument doc, String fieldName, List<String> defaultValue) {
+        Object value = getField(doc, fieldName);
+        if (value == null) {
+            return defaultValue != null ? defaultValue : new ArrayList<>();
+        }
+        if (value instanceof Collection<?>) {
+            List<String> result = new ArrayList<>();
+            for (Object item : (Collection<?>) value) {
+                if (item != null) {
+                    result.add(item.toString());
+                }
+            }
+            return result;
+        } else if (value instanceof String) {
+            return new ArrayList<>(List.of((String) value));
+        }
+        return defaultValue != null ? defaultValue : new ArrayList<>();
+    }
+}
+
+================================================================================
+6. APPLICATION PROPERTIES
+================================================================================
+File: src/main/resources/application.properties
+--------------------------------------------------------------------------------
+spring.application.name=solr-microservice
+server.port=8081
+
+# Solr core server URL
+solr.url=http://localhost:8983/solr
+
+# Eureka (if used)
+eureka.client.service-url.defaultZone=http://10.79.184.24:8761/eureka
+eureka.client.register-with-eureka=true
+eureka.client.fetch-registry=true
+
+eureka.instance.prefer-ip-address=true
+
+spring.data.solr.host=http://localhost:8983/solr
+
+================================================================================
+END OF SOURCE CODE
+================================================================================

@@ -1,0 +1,471 @@
+================================================================================
+AGGREGATOR SERVICE SOURCE CODE DOCUMENTATION
+================================================================================
+
+This file contains the complete source code for the Aggregator Service project
+including all Java classes, configuration files, and project structure.
+
+================================================================================
+PROJECT STRUCTURE
+================================================================================
+
+src/main/java/com/example/aggregator/
+├── AggregatorServiceApplication.java
+├── config/
+│   └── WordMappingConfig.java
+├── controller/
+│   └── AggregatorController.java
+├── model/
+│   └── SearchResult.java
+└── service/
+    └── AggregatorService.java
+
+src/main/resources/
+└── application.properties
+
+================================================================================
+MAIN APPLICATION CLASS
+================================================================================
+
+File: src/main/java/com/example/aggregator/AggregatorServiceApplication.java
+--------------------------------------------------------------------------------
+package com.example.aggregator;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.netflix.eureka.EnableEurekaClient;
+
+@SpringBootApplication
+@EnableEurekaClient
+public class AggregatorServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(AggregatorServiceApplication.class, args);
+    }
+}
+
+================================================================================
+CONFIGURATION CLASSES
+================================================================================
+
+File: src/main/java/com/example/aggregator/config/WordMappingConfig.java
+--------------------------------------------------------------------------------
+package com.example.aggregator.config;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.util.*;
+
+@Configuration
+public class WordMappingConfig {
+    @Bean
+    public Map<String, List<String>> synonymMap() {
+        Map<String, List<String>> map = new HashMap<>();
+        map.put("java", Arrays.asList("java", "jdk", "jvm", "spring"));
+        map.put("laptop", Arrays.asList("laptop", "notebook", "ultrabook"));
+        map.put("revenue", Arrays.asList("revenue", "sales", "income"));
+        map.put("ai", Arrays.asList("ai", "artificial intelligence", "ml", "machine learning"));
+        map.put("crypto", Arrays.asList("crypto", "bitcoin", "btc", "ethereum"));
+        return map;
+    }
+}
+
+================================================================================
+CONTROLLER CLASSES
+================================================================================
+
+File: src/main/java/com/example/aggregator/controller/AggregatorController.java
+--------------------------------------------------------------------------------
+package com.example.aggregator.controller;
+
+import com.example.aggregator.service.AggregatorService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api")
+@CrossOrigin(origins = "*")
+public class AggregatorController {
+
+    @Autowired
+    private AggregatorService aggregatorService;
+
+    @GetMapping("/unified-search")
+    public Map<String, Object> unifiedSearch(
+            @RequestParam(defaultValue = "*") String q,
+            @RequestParam(defaultValue = "default") String sort) {
+        return aggregatorService.unifiedSearch(q, sort);
+    }
+}
+
+================================================================================
+MODEL CLASSES
+================================================================================
+
+File: src/main/java/com/example/aggregator/model/SearchResult.java
+--------------------------------------------------------------------------------
+package com.example.aggregator.model;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+import lombok.Data;
+
+@Data
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class SearchResult {
+    private String id;
+    private String title;
+    private String description;
+    private String url;
+    private String source;
+    private String subsource;
+    private String timestamp;
+    private String price;
+    private String tags;
+    private Integer votes;
+}
+
+================================================================================
+SERVICE CLASSES
+================================================================================
+
+File: src/main/java/com/example/aggregator/service/AggregatorService.java
+--------------------------------------------------------------------------------
+package com.example.aggregator.service;
+
+import com.example.aggregator.model.SearchResult;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+@Service
+public class AggregatorService {
+
+    @Value("${data.services.solr}")
+    private String solrServiceUrl;
+
+    @Value("${data.services.mysql}")
+    private String mysqlServiceUrl;
+
+    @Value("${data.services.mongo}")
+    private String mongoServiceUrl;
+
+    @Autowired
+    private Map<String, List<String>> synonymMap;
+
+    private final RestTemplate restTemplate = new RestTemplate();
+
+    public Map<String, Object> unifiedSearch(String query, String sort) {
+        if ("*".equals(query)) {
+            query = "";
+        }
+
+        String expandedQuery = expandQuery(query);
+
+        List<SearchResult> allResults = new ArrayList<>();
+        Map<String, Integer> sourceCounts = new HashMap<>();
+        Map<String, Map<String, Integer>> subsourceCounts = new HashMap<>();
+
+        // Solr
+        List<SearchResult> solrResults = fetchFromService(solrServiceUrl + "/api/search?query=" + urlEncode(expandedQuery), "solr");
+        allResults.addAll(solrResults);
+        updateCounts(sourceCounts, subsourceCounts, solrResults);
+
+        // SQL
+        List<SearchResult> sqlResults = fetchFromService(mysqlServiceUrl + "/api/search?query=" + urlEncode(expandedQuery), "mysql");
+        allResults.addAll(sqlResults);
+        updateCounts(sourceCounts, subsourceCounts, sqlResults);
+
+        // Mongo
+        List<SearchResult> mongoResults = fetchFromService(mongoServiceUrl + "/api/search?query=" + urlEncode(expandedQuery), "mongo");
+        allResults.addAll(mongoResults);
+        updateCounts(sourceCounts, subsourceCounts, mongoResults);
+
+        // Sorting
+        sortResults(allResults, sort);
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("results", allResults);
+        response.put("sourceCounts", sourceCounts);
+        response.put("subsourceCounts", subsourceCounts);
+
+        return response;
+    }
+
+    private List<SearchResult> fetchFromService(String url, String source) {
+        try {
+            ResponseEntity<List<Map<String, Object>>> response = restTemplate.exchange(
+                    url, HttpMethod.GET, null, new ParameterizedTypeReference<>() {});
+            List<Map<String, Object>> items = response.getBody();
+            if (items == null) return Collections.emptyList();
+
+            List<SearchResult> results = new ArrayList<>();
+            for (Map<String, Object> item : items) {
+                SearchResult r = new SearchResult();
+                String originalId = item.getOrDefault("id", UUID.randomUUID().toString()).toString();
+                r.setId(source + "-" + originalId);
+
+                String subsource = item.getOrDefault("source", source).toString().toLowerCase();
+                r.setSource(source);
+                r.setSubsource(subsource);
+
+                if ("mongo".equals(source)) {
+                    Map<String, Object> fields = (Map<String, Object>) item.get("fields");
+                    if (fields == null) continue;
+
+                    // Common timestamp
+                    Object ts = item.get("timestamp");
+                    if (ts != null) r.setTimestamp(ts.toString());
+
+                    switch (subsource) {
+                        case "books" -> {
+                            Object title = fields.get("title");
+                            r.setTitle(title != null ? title.toString() : "No Title");
+
+                            Object author = fields.get("author");
+                            String desc = author != null ? "Author: " + author.toString() : null;
+
+                            Object subjects = fields.get("subjects");
+                            if (subjects instanceof List<?> subjectList && !subjectList.isEmpty()) {
+                                desc += "\nSubjects: " + String.join(", ",
+                                        subjectList.stream().map(Object::toString).toList());
+                            }
+
+                            Object subjectKey = fields.get("subject_key");
+                            if (subjectKey != null) {
+                                desc += "\nCategory: " + subjectKey.toString();
+                            }
+
+                            r.setDescription(desc);
+                        }
+
+                        case "quotes" -> {
+                            r.setTitle("Quote");
+                            r.setDescription((fields.get("text") != null ? fields.get("text").toString() : ""));
+                            Object quoteAuthor = fields.get("author");
+                            if (quoteAuthor != null) r.setDescription(r.getDescription() + "\nBy: " + quoteAuthor);
+
+                            Object tags = fields.get("tags");
+                            if (tags instanceof List<?> list) {
+                                r.setTags(String.join(", ", list.stream().map(Object::toString).toList()));
+                            }
+                        }
+
+                        case "crypto" -> {
+                            r.setTitle(fields.getOrDefault("name", "Crypto Coin").toString());
+                            StringBuilder desc = new StringBuilder();
+
+                            desc.append("Symbol: ").append(fields.getOrDefault("symbol", "")).append("\n");
+                            desc.append("Price: ").append(fields.getOrDefault("price", "")).append("\n");
+                            desc.append("Market Cap: ").append(fields.getOrDefault("market_cap", "")).append("\n");
+                            desc.append("Volume: ").append(fields.getOrDefault("volume", "")).append("\n");
+                            desc.append("Last Updated: ").append(fields.getOrDefault("last_updated", ""));
+
+                            r.setDescription(desc.toString());
+                        }
+
+                        case "foodfacts" -> {
+                            r.setTitle(fields.getOrDefault("name", "Food Item").toString());
+
+                            StringBuilder desc = new StringBuilder();
+                            desc.append("Brands: ").append(fields.getOrDefault("brands", "")).append("\n");
+                            desc.append("Categories: ").append(fields.getOrDefault("categories", "")).append("\n");
+                            desc.append("Ingredients: ").append(fields.getOrDefault("ingredients", "")).append("\n");
+
+                            Object nutriments = fields.get("nutriments");
+                            if (nutriments instanceof Map<?, ?> nutriMap) {
+                                desc.append("Nutriments:\n");
+                                for (Map.Entry<?, ?> entry : nutriMap.entrySet()) {
+                                    desc.append(" - ").append(entry.getKey()).append(": ").append(entry.getValue()).append("\n");
+                                }
+                            }
+
+                            r.setDescription(desc.toString());
+                        }
+
+                        case "universities" -> {
+                            r.setTitle(fields.getOrDefault("name", "University").toString());
+                            StringBuilder desc = new StringBuilder();
+
+                            desc.append("Country: ").append(fields.getOrDefault("country", "")).append("\n");
+
+                            Object domains = fields.get("domains");
+                            if (domains instanceof List<?> list) {
+                                desc.append("Domains: ").append(String.join(", ",
+                                        list.stream().map(Object::toString).toList())).append("\n");
+                            }
+
+                            Object webPages = fields.get("web_pages");
+                            if (webPages instanceof List<?> list) {
+                                desc.append("Web Pages: ").append(String.join(", ",
+                                        list.stream().map(Object::toString).toList()));
+                            }
+
+                            r.setDescription(desc.toString());
+                        }
+
+                        default -> {
+                            r.setTitle(fields.getOrDefault("title", "Unknown").toString());
+                            r.setDescription("No detailed formatter found.");
+                        }
+                    }
+                } else {
+                    // Solr & SQL logic (same as before)
+//                    Object rawTitle = item.get("title");
+//                    if (rawTitle == null) rawTitle = item.get("name");
+//                    if (rawTitle instanceof List<?> list && !list.isEmpty()) {
+//                        r.setTitle(list.get(0).toString());
+//                    } else if (rawTitle != null) {
+//                        r.setTitle(rawTitle.toString());
+//                    } else {
+//                        r.setTitle("No Title");
+//                    }
+
+//                    Object rawDesc = item.get("plot");
+//                    if (rawDesc == null) rawDesc = item.get("summary");
+//                    if (rawDesc == null) rawDesc = item.get("description");
+//                    if (rawDesc != null) {
+//                        if (rawDesc instanceof List<?> list && !list.isEmpty()) {
+//                            r.setDescription(list.get(0).toString());
+//                        } else {
+//                            r.setDescription(rawDesc.toString());
+//                        }
+//                    }
+//
+//                    Object urlObj = item.get("url");
+//                    if (urlObj == null) urlObj = item.get("url_s");
+//                    if (urlObj == null) urlObj = item.get("link");
+//                    if (urlObj != null) r.setUrl(urlObj.toString());
+                 // Title
+                    Object rawTitle = item.get("title");
+                    if (rawTitle == null) rawTitle = item.get("title_txt");
+                    if (rawTitle == null) rawTitle = item.get("name");
+                    if (rawTitle instanceof List<?> list && !list.isEmpty()) {
+                        r.setTitle(list.get(0).toString());
+                    } else if (rawTitle != null) {
+                        r.setTitle(rawTitle.toString());
+                    } else {
+                        r.setTitle("No Title");
+                    }
+
+                    // Description / Summary / Plot
+                    Object plot = item.get("plot");
+                    Object summary = item.get("summary");
+                    if (summary == null) summary = item.get("summary_txt");
+                    Object description = item.get("description");
+
+                    if (plot != null) {
+                        if (plot instanceof List<?> list && !list.isEmpty()) {
+                            r.setDescription(list.get(0).toString());
+                        } else {
+                            r.setDescription(plot.toString());
+                        }
+                    } else if (summary != null) {
+                        if (summary instanceof List<?> list && !list.isEmpty()) {
+                            r.setDescription(list.get(0).toString());
+                        } else {
+                            r.setDescription(summary.toString());
+                        }
+                    } else if (description != null) {
+                        if (description instanceof List<?> list && !list.isEmpty()) {
+                            r.setDescription(list.get(0).toString());
+                        } else {
+                            r.setDescription(description.toString());
+                        }
+                    }
+
+                    // Timestamp
+                    Object ts = item.get("timestamp");
+                    if (ts == null) ts = item.get("timestamp_dt");
+                    if (ts == null) ts = item.get("date_dt");
+                    if (ts != null) r.setTimestamp(ts.toString());
+
+                    // URL
+                    Object urlObj = item.get("url");
+                    if (urlObj == null) urlObj = item.get("url_s");
+                    if (urlObj == null) urlObj = item.get("link");
+                    if (urlObj != null) r.setUrl(urlObj.toString());
+
+                }
+
+                if (item.get("votes") instanceof Number votes) r.setVotes(votes.intValue());
+                if (item.get("price") != null) r.setPrice(item.get("price").toString());
+                if (item.get("tags") != null) r.setTags(item.get("tags").toString());
+
+                results.add(r);
+            }
+
+            return results;
+        } catch (Exception e) {
+            System.out.println("Error fetching from " + source + ": " + e.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private void updateCounts(Map<String, Integer> sourceCounts,
+                              Map<String, Map<String, Integer>> subsourceCounts,
+                              List<SearchResult> results) {
+        for (SearchResult r : results) {
+            String source = r.getSource();
+            String subsource = r.getSubsource();
+
+            sourceCounts.put(source, sourceCounts.getOrDefault(source, 0) + 1);
+
+            subsourceCounts.putIfAbsent(source, new HashMap<>());
+            Map<String, Integer> subs = subsourceCounts.get(source);
+            subs.put(subsource, subs.getOrDefault(subsource, 0) + 1);
+        }
+    }
+
+    private void sortResults(List<SearchResult> results, String sort) {
+        if ("date-desc".equalsIgnoreCase(sort)) {
+            results.sort(Comparator.comparing(SearchResult::getTimestamp, Comparator.nullsLast(Comparator.reverseOrder())));
+        } else if ("date-asc".equalsIgnoreCase(sort)) {
+            results.sort(Comparator.comparing(SearchResult::getTimestamp, Comparator.nullsLast(Comparator.naturalOrder())));
+        } else if ("popularity".equalsIgnoreCase(sort)) {
+            results.sort(Comparator.comparing(SearchResult::getVotes, Comparator.nullsLast(Comparator.reverseOrder())));
+        }
+    }
+
+    private String urlEncode(String text) {
+        return URLEncoder.encode(text, StandardCharsets.UTF_8);
+    }
+
+    private String expandQuery(String query) {
+        List<String> terms = new ArrayList<>();
+        String[] tokens = query.toLowerCase().split("\\s+");
+        for (String token : tokens) {
+            terms.add(token);
+            if (synonymMap.containsKey(token)) {
+                terms.addAll(synonymMap.get(token));
+            }
+        }
+        return String.join(" ", terms);
+    }
+}
+
+================================================================================
+APPLICATION PROPERTIES
+================================================================================
+
+File: src/main/resources/application.properties
+--------------------------------------------------------------------------------
+server.port=8080
+spring.application.name=aggregator-service
+
+data.services.solr=http://localhost:8081
+data.services.mysql=http://localhost:8082
+data.services.mongo=http://localhost:8083
+
+================================================================================
+END OF DOCUMENTATION
+================================================================================

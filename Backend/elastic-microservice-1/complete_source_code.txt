@@ -1,0 +1,988 @@
+================================================================================
+COMPLETE SOURCE CODE - ELASTIC MICROSERVICE 1
+================================================================================
+
+This file contains the complete source code for all files in the elastic-microservice-1 project.
+
+================================================================================
+1. MAIN APPLICATION CLASS
+================================================================================
+File: src/main/java/com/example/elastic/ElasticMicroservice1Application.java
+--------------------------------------------------------------------------------
+package com.example.elastic;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class ElasticMicroservice1Application {
+
+	public static void main(String[] args) {
+		SpringApplication.run(ElasticMicroservice1Application.class, args);
+	}
+
+}
+
+================================================================================
+2. CONFIGURATION FILES
+================================================================================
+File: src/main/java/com/example/elastic/config/ElasticSearchConfig.java
+--------------------------------------------------------------------------------
+package com.example.elastic.config;
+
+import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.json.jackson.JacksonJsonpMapper;
+import co.elastic.clients.transport.rest_client.RestClientTransport;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import org.apache.http.HttpHost;
+import org.apache.http.auth.AuthScope;
+import org.apache.http.auth.UsernamePasswordCredentials;
+import org.apache.http.impl.client.BasicCredentialsProvider;
+import org.elasticsearch.client.RestClient;
+import org.elasticsearch.client.RestClientBuilder;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import javax.net.ssl.*;
+import java.security.cert.X509Certificate;
+
+@Configuration
+public class ElasticSearchConfig {
+
+    @Value("${spring.elasticsearch.uris:https://localhost:9200}")
+    private String esUri;
+
+    @Value("${spring.elasticsearch.username:elastic}")
+    private String username;
+
+    @Value("${spring.elasticsearch.password}")
+    private String password;
+
+    @Bean
+    public ElasticsearchClient elasticsearchClient() {
+        // parse host/port/scheme from esUri if you like; here we assume https://localhost:9200
+        RestClientBuilder builder = RestClient.builder(new HttpHost("localhost", 9200, "https"))
+            .setHttpClientConfigCallback(httpClientBuilder -> {
+                // Basic auth
+                BasicCredentialsProvider creds = new BasicCredentialsProvider();
+                creds.setCredentials(AuthScope.ANY, new UsernamePasswordCredentials(username, password));
+                httpClientBuilder.setDefaultCredentialsProvider(creds);
+
+                // Trust-all SSL for dev (⚠️ do NOT use in prod)
+                httpClientBuilder.setSSLContext(createTrustAllSSLContext());
+                return httpClientBuilder;
+            });
+
+        RestClient restClient = builder.build();
+
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.registerModule(new JavaTimeModule());
+        JacksonJsonpMapper jsonMapper = new JacksonJsonpMapper(mapper);
+
+        RestClientTransport transport = new RestClientTransport(restClient, jsonMapper);
+        return new ElasticsearchClient(transport);
+    }
+
+    private static SSLContext createTrustAllSSLContext() {
+        try {
+            SSLContext sslContext = SSLContext.getInstance("TLS");
+            sslContext.init(null, new TrustManager[]{
+                new X509TrustManager() {
+                    public void checkClientTrusted(X509Certificate[] xcs, String s) {}
+                    public void checkServerTrusted(X509Certificate[] xcs, String s) {}
+                    public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                }
+            }, new java.security.SecureRandom());
+            return sslContext;
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to create trust-all SSL context", e);
+        }
+    }
+}
+
+================================================================================
+3. APPLICATION PROPERTIES
+================================================================================
+File: src/main/resources/application.properties
+--------------------------------------------------------------------------------
+server.port=8084
+spring.application.name=elastic-microservice-1
+
+spring.elasticsearch.uris=https://localhost:9200
+spring.elasticsearch.username=elastic
+spring.elasticsearch.password=iqyPiZpQUz47NOwPAPNr
+
+================================================================================
+4. CONTROLLERS
+================================================================================
+File: src/main/java/com/example/elastic/controllers/SearchController.java
+--------------------------------------------------------------------------------
+package com.example.elastic.controllers;
+
+import com.example.elastic.entities.Designs;
+import com.example.elastic.entities.Games;
+import com.example.elastic.entities.Jobs;
+import com.example.elastic.services.DesignsService;
+import com.example.elastic.services.GamesService;
+import com.example.elastic.services.JobsService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.*;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
+@RestController
+@RequestMapping("/api")
+@CrossOrigin(origins = "*")
+public class SearchController {
+
+    private final DesignsService designsService;
+    private final JobsService jobsService;
+    private final GamesService gamesService;
+
+    @Autowired
+    public SearchController(DesignsService designsService,
+                            JobsService jobsService,
+                            GamesService gamesService) {
+        this.designsService = designsService;
+        this.jobsService = jobsService;
+        this.gamesService = gamesService;
+    }
+
+    /**
+     * Unified search across designs, jobs, and games.
+     * Example: GET /api/search?query=uk sql
+     *          GET /api/search?query=uk mongo
+     *          GET /api/search?query=uk solr
+     */
+    @GetMapping("/search")
+    public UnifiedSearchResponse searchAll(@RequestParam("query") String query) {
+        // ----- Designs: title + description + smart timestamp -----
+        List<Designs> designs = new ArrayList<>();
+        designs.addAll(safe(() -> designsService.searchByTitle(query)));
+        designs.addAll(safe(() -> designsService.searchByDescription(query)));
+        designs.addAll(safe(() -> designsService.searchByTimestamp(query)));
+        // Deduplicate by a stable key (prefer link, else title)
+        designs = dedupe(designs, d -> optLower(d.getLink()).orElse(optLower(d.getTitle()).orElse(UUID.randomUUID().toString())));
+
+        // ----- Jobs: title + company + location + tags -----
+        List<Jobs> jobs = new ArrayList<>();
+        jobs.addAll(safe(() -> jobsService.searchJobsByTitle(query)));
+        jobs.addAll(safe(() -> jobsService.searchJobsByCompany(query)));
+        jobs.addAll(safe(() -> jobsService.searchJobsByLocation(query)));
+        jobs.addAll(safe(() -> jobsService.searchJobsByTag(query)));
+        // Deduplicate by link if present, else title+company+location
+        jobs = dedupe(jobs, j -> optLower(j.getLink())
+                .orElse((optLower(j.getTitle()).orElse("") + "|" +
+                         optLower(j.getCompany()).orElse("") + "|" +
+                         optLower(j.getLocation()).orElse(""))));
+
+        // ----- Games: name + developer + publisher + tags -----
+        List<Games> games = new ArrayList<>();
+        games.addAll(safe(() -> gamesService.searchGamesByNameFuzzy(query)));
+        games.addAll(safe(() -> gamesService.searchGamesByDeveloper(query)));
+        games.addAll(safe(() -> gamesService.searchGamesByPublisher(query)));
+        games.addAll(safe(() -> gamesService.searchGamesByTags(query)));
+        // Deduplicate by url if present, else name+developer+publisher
+        games = dedupe(games, g -> optLower(getUrl(g))
+                .orElse((optLower(getName(g)).orElse("") + "|" +
+                         optLower(getDeveloper(g)).orElse("") + "|" +
+                         optLower(getPublisher(g)).orElse(""))));
+
+        return new UnifiedSearchResponse(designs, jobs, games);
+    }
+
+    // -------- helpers --------
+
+    private static <T> List<T> safe(ThrowingSupplier<List<T>> sup) {
+        try { return Optional.ofNullable(sup.get()).orElseGet(Collections::emptyList); }
+        catch (Exception e) { e.printStackTrace(); return Collections.emptyList(); }
+    }
+
+    private static Optional<String> optLower(String s) {
+        return Optional.ofNullable(s).map(v -> v.toLowerCase(Locale.ROOT));
+    }
+
+    private static <T> List<T> dedupe(List<T> list, Function<T, String> keyFn) {
+        return new ArrayList<>(list.stream()
+                .filter(Objects::nonNull)
+                .collect(Collectors.toMap(
+                        keyFn,
+                        Function.identity(),
+                        (a, b) -> a, // keep first
+                        LinkedHashMap::new))
+                .values());
+    }
+
+    // These getters keep the controller resilient if your Games class changes
+    private static String getUrl(Games g) { try { return (String) Games.class.getMethod("getUrl").invoke(g); } catch (Exception e) { return null; } }
+    private static String getName(Games g) { try { return (String) Games.class.getMethod("getName").invoke(g); } catch (Exception e) { return null; } }
+    private static String getDeveloper(Games g) { try { return (String) Games.class.getMethod("getDeveloper").invoke(g); } catch (Exception e) { return null; } }
+    private static String getPublisher(Games g) { try { return (String) Games.class.getMethod("getPublisher").invoke(g); } catch (Exception e) { return null; } }
+
+    @FunctionalInterface
+    private interface ThrowingSupplier<T> { T get() throws Exception; }
+
+    // Response DTO
+    public static class UnifiedSearchResponse {
+        private List<Designs> designs;
+        private List<Jobs> jobs;
+        private List<Games> games;
+
+        public UnifiedSearchResponse() { }
+
+        public UnifiedSearchResponse(List<Designs> designs, List<Jobs> jobs, List<Games> games) {
+            this.designs = designs;
+            this.jobs = jobs;
+            this.games = games;
+        }
+
+        public List<Designs> getDesigns() { return designs; }
+        public void setDesigns(List<Designs> designs) { this.designs = designs; }
+
+        public List<Jobs> getJobs() { return jobs; }
+        public void setJobs(List<Jobs> jobs) { this.jobs = jobs; }
+
+        public List<Games> getGames() { return games; }
+        public void setGames(List<Games> games) { this.games = games; }
+    }
+}
+
+================================================================================
+5. ENTITIES
+================================================================================
+File: src/main/java/com/example/elastic/entities/Designs.java
+--------------------------------------------------------------------------------
+package com.example.elastic.entities;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+import org.springframework.data.annotation.Id;
+import org.springframework.data.elasticsearch.annotations.Document;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Document(indexName = "designs")
+public class Designs {
+
+    @Id
+    private String id;
+
+    private String title;
+    private String description;
+    private String image_url;
+    private String link;
+    private String timestamp;
+}
+
+File: src/main/java/com/example/elastic/entities/Games.java
+--------------------------------------------------------------------------------
+package com.example.elastic.entities;
+
+import java.util.List;
+
+public class Games {
+
+	private String name;
+    private String release_date;
+    private String description;
+    private String developer;
+    private String publisher;
+    private List<String> tags;
+    private String url;
+    private String timestamp;
+
+    // --- Getters & Setters ---
+
+    public String getName() {
+        return name;
+    }
+
+    public void setName(String name) {
+        this.name = name;
+    }
+
+    public String getRelease_date() {
+        return release_date;
+    }
+
+    public void setRelease_date(String release_date) {
+        this.release_date = release_date;
+    }
+
+    public String getDescription() {
+        return description;
+    }
+
+    public void setDescription(String description) {
+        this.description = description;
+    }
+
+    public String getDeveloper() {
+        return developer;
+    }
+
+    public void setDeveloper(String developer) {
+        this.developer = developer;
+    }
+
+    public String getPublisher() {
+        return publisher;
+    }
+
+    public void setPublisher(String publisher) {
+        this.publisher = publisher;
+    }
+
+    public List<String> getTags() {
+        return tags;
+    }
+
+    public void setTags(List<String> tags) {
+        this.tags = tags;
+    }
+
+    public String getUrl() {
+        return url;
+    }
+
+    public void setUrl(String url) {
+        this.url = url;
+    }
+
+    public String getTimestamp() {
+        return timestamp;
+    }
+
+    public void setTimestamp(String timestamp) {
+        this.timestamp = timestamp;
+    }
+	
+}
+
+File: src/main/java/com/example/elastic/entities/Jobs.java
+--------------------------------------------------------------------------------
+package com.example.elastic.entities;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+
+import java.util.List;
+
+import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@JsonIgnoreProperties(ignoreUnknown = true)
+public class Jobs {
+
+    private String title;
+    private String company;
+    private String location;
+    private List<String> tags;
+    private String link;
+    private String description;
+}
+
+================================================================================
+6. SERVICES
+================================================================================
+File: src/main/java/com/example/elastic/services/DesignsService.java
+--------------------------------------------------------------------------------
+package com.example.elastic.services;
+
+import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.ElasticsearchException;
+import co.elastic.clients.elasticsearch._types.query_dsl.*;
+import co.elastic.clients.elasticsearch.core.IndexRequest;
+import co.elastic.clients.elasticsearch.core.IndexResponse;
+import co.elastic.clients.elasticsearch.core.SearchRequest;
+import co.elastic.clients.elasticsearch.core.SearchResponse;
+import co.elastic.clients.elasticsearch.core.search.Hit;
+import co.elastic.clients.json.JsonData;
+
+import com.example.elastic.entities.Designs;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.time.LocalDate;
+import java.time.Year;
+import java.time.YearMonth;
+import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+@Service
+public class DesignsService {
+
+    private static final String INDEX_NAME = "designs";
+    private static final int DEFAULT_SIZE = 200;
+
+    private final ElasticsearchClient elasticsearchClient;
+
+    @Autowired
+    public DesignsService(ElasticsearchClient elasticsearchClient) {
+        this.elasticsearchClient = elasticsearchClient;
+    }
+
+    /* -------------------- CRUD -------------------- */
+
+    public String saveDesign(Designs design) {
+        try {
+            IndexRequest<Designs> request = IndexRequest.of(i -> i
+                .index(INDEX_NAME)
+                .document(design)
+            );
+            IndexResponse response = elasticsearchClient.index(request);
+            return response.id();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to save design to Elasticsearch", e);
+        }
+    }
+
+    public List<Designs> getAllDesigns() {
+        try {
+            SearchRequest request = SearchRequest.of(s -> s
+                .index(INDEX_NAME)
+                .size(DEFAULT_SIZE)
+                .query(q -> q.matchAll(m -> m))
+            );
+            SearchResponse<Designs> response = elasticsearchClient.search(request, Designs.class);
+            return response.hits().hits().stream()
+                .map(Hit::source)
+                .collect(Collectors.toList());
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    /* -------------------- PARTIAL + FUZZY (title, description) -------------------- */
+
+    public List<Designs> searchByTitle(String title) {
+        return searchByFieldPartialAndFuzzy("title", title);
+    }
+
+    public List<Designs> searchByDescription(String description) {
+        return searchByFieldPartialAndFuzzy("description", description);
+    }
+
+    /* -------------------- SMART DATE SEARCH (timestamp) -------------------- */
+
+    public List<Designs> searchByTimestamp(String ts) {
+        if (ts == null || ts.isBlank()) return Collections.emptyList();
+
+        // Try YYYY-MM-DD
+        if (Patterns.YYYY_MM_DD.matcher(ts).matches()) {
+            try {
+                LocalDate day = LocalDate.parse(ts, DateTimeFormatter.ISO_LOCAL_DATE);
+                String gte = day.toString();
+                String lt  = day.plusDays(1).toString();
+                return runRangeDateSearch("timestamp", gte, lt);
+            } catch (Exception ignore) { /* fall through */ }
+        }
+
+        // Try YYYY-MM
+        if (Patterns.YYYY_MM.matcher(ts).matches()) {
+            try {
+                YearMonth ym = YearMonth.parse(ts);
+                String gte = ym.atDay(1).toString();
+                String lt  = ym.plusMonths(1).atDay(1).toString();
+                return runRangeDateSearch("timestamp", gte, lt);
+            } catch (Exception ignore) { /* fall through */ }
+        }
+
+        // Try YYYY
+        if (Patterns.YYYY.matcher(ts).matches()) {
+            try {
+                Year y = Year.parse(ts);
+                String gte = y.atDay(1).toString();                  // YYYY-01-01
+                String lt  = y.plusYears(1).atDay(1).toString();     // next year-01-01
+                return runRangeDateSearch("timestamp", gte, lt);
+            } catch (Exception ignore) { /* fall through */ }
+        }
+
+        // If not a clean date prefix, try wildcard on keyword (if timestamp indexed as text/keyword)
+        // This handles cases like "2025-08T16" etc.
+        try {
+            return runWildcardSearch("timestamp.keyword", ts.toLowerCase(Locale.ROOT), DEFAULT_SIZE);
+        } catch (ElasticsearchException ex) {
+            // fallback: try base field, in case timestamp is actually text
+            try {
+                return runWildcardSearch("timestamp", ts.toLowerCase(Locale.ROOT), DEFAULT_SIZE);
+            } catch (Exception ex2) {
+                ex2.printStackTrace();
+                return Collections.emptyList();
+            }
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    /* --------- Fuzzy-only (optional, if you still need these) --------- */
+
+    public List<Designs> searchByTitleFuzzy(String title) {
+        return searchByFieldFuzzyOnly("title", title);
+    }
+
+    public List<Designs> searchByDescriptionFuzzy(String description) {
+        return searchByFieldFuzzyOnly("description", description);
+    }
+
+    public List<Designs> searchByTimestampFuzzy(String timestamp) {
+        // Only useful if timestamp is indexed as text; otherwise date fields don’t support fuzzy.
+        return searchByFieldFuzzyOnly("timestamp", timestamp);
+    }
+
+    /* -------------------- Helpers -------------------- */
+
+    private List<Designs> searchByFieldPartialAndFuzzy(String field, String value) {
+        if (value == null || value.isBlank()) return Collections.emptyList();
+
+        String needleLower = value.toLowerCase(Locale.ROOT).trim();
+        String keywordField = field + ".keyword";
+
+        try {
+            Query q = combineWildcardAndFuzzy(keywordField, field, needleLower, value);
+            return runSearch(q, DEFAULT_SIZE);
+        } catch (ElasticsearchException e) {
+            // e.g., keyword subfield missing -> fall back to base field for wildcard
+            Query q = combineWildcardAndFuzzy(field, field, needleLower, value);
+            return safeRunSearch(q, DEFAULT_SIZE);
+        } catch (IOException io) {
+            io.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Designs> searchByFieldFuzzyOnly(String field, String value) {
+        if (value == null || value.isBlank()) return Collections.emptyList();
+        try {
+            Query fuzzy = MatchQuery.of(m -> m
+                .field(field)
+                .query(value)
+                .fuzziness("AUTO")
+            )._toQuery();
+            return runSearch(fuzzy, DEFAULT_SIZE);
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    private Query combineWildcardAndFuzzy(String fieldForWildcard, String fieldForFuzzy, String lowerNeedle, String rawNeedle) {
+        Query wildcard = WildcardQuery.of(w -> w
+            .field(fieldForWildcard)
+            .wildcard("*" + lowerNeedle + "*")
+            .caseInsensitive(true)
+        )._toQuery();
+
+        Query fuzzy = MatchQuery.of(m -> m
+            .field(fieldForFuzzy)
+            .query(rawNeedle)
+            .fuzziness("AUTO")
+        )._toQuery();
+
+        return BoolQuery.of(b -> b
+            .should(wildcard)
+            .should(fuzzy)
+            .minimumShouldMatch("1")
+        )._toQuery();
+    }
+
+    private List<Designs> runSearch(Query q, int size) throws IOException {
+        SearchResponse<Designs> response = elasticsearchClient.search(s -> s
+            .index(INDEX_NAME)
+            .size(size)
+            .query(q), Designs.class);
+        return response.hits().hits().stream().map(Hit::source).collect(Collectors.toList());
+    }
+
+    private List<Designs> safeRunSearch(Query q, int size) {
+        try {
+            return runSearch(q, size);
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Designs> runWildcardSearch(String fieldForQuery, String needleRaw, int size) throws IOException {
+        Query q = WildcardQuery.of(w -> w
+            .field(fieldForQuery)
+            .wildcard("*" + needleRaw + "*")
+            .caseInsensitive(true)
+        )._toQuery();
+
+        SearchResponse<Designs> response = elasticsearchClient.search(s -> s
+            .index(INDEX_NAME)
+            .size(size)
+            .query(q), Designs.class);
+
+        return response.hits().hits().stream().map(Hit::source).collect(Collectors.toList());
+    }
+
+    private List<Designs> runRangeDateSearch(String field, String gteIso, String ltIso) {
+        try {
+            Query q = RangeQuery.of(r -> r
+                .field(field)
+                .gte(JsonData.of(gteIso))
+                .lt(JsonData.of(ltIso))
+            )._toQuery();
+            return runSearch(q, DEFAULT_SIZE);
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    /* ------------ patterns ------------ */
+    private static final class Patterns {
+        static final Pattern YYYY        = Pattern.compile("^\\d{4}$");
+        static final Pattern YYYY_MM     = Pattern.compile("^\\d{4}-\\d{2}$");
+        static final Pattern YYYY_MM_DD  = Pattern.compile("^\\d{4}-\\d{2}-\\d{2}$");
+    }
+}
+
+File: src/main/java/com/example/elastic/services/GamesService.java
+--------------------------------------------------------------------------------
+package com.example.elastic.services;
+
+import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.ElasticsearchException;
+import co.elastic.clients.elasticsearch._types.query_dsl.Query;
+import co.elastic.clients.elasticsearch._types.query_dsl.WildcardQuery;
+import co.elastic.clients.elasticsearch.core.IndexRequest;
+import co.elastic.clients.elasticsearch.core.IndexResponse;
+import co.elastic.clients.elasticsearch.core.SearchRequest;
+import co.elastic.clients.elasticsearch.core.SearchResponse;
+import co.elastic.clients.elasticsearch.core.search.Hit;
+import com.example.elastic.entities.Games;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.stream.Collectors;
+
+@Service
+public class GamesService {
+
+    private static final String INDEX_NAME = "games";
+    private static final int DEFAULT_SIZE = 200;
+
+    private final ElasticsearchClient elasticsearchClient;
+
+    @Autowired
+    public GamesService(ElasticsearchClient elasticsearchClient) {
+        this.elasticsearchClient = elasticsearchClient;
+    }
+
+    /* -------------------- CRUD -------------------- */
+
+    public String saveGame(Games game) {
+        try {
+            IndexRequest<Games> request = IndexRequest.of(i -> i
+                .index(INDEX_NAME)
+                .document(game)
+            );
+            IndexResponse response = elasticsearchClient.index(request);
+            return response.id();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to save game to Elasticsearch", e);
+        }
+    }
+
+    public List<Games> getAllGames() {
+        try {
+            SearchRequest request = SearchRequest.of(s -> s
+                .index(INDEX_NAME)
+                .size(DEFAULT_SIZE)
+                .query(q -> q.matchAll(m -> m))
+            );
+            SearchResponse<Games> response = elasticsearchClient.search(request, Games.class);
+            return response.hits().hits().stream()
+                .map(Hit::source)
+                .collect(Collectors.toList());
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    /* -------------------- PARTIAL (CONTAINS) SEARCH -------------------- */
+
+    // Public search APIs used by your controller
+    public List<Games> searchGamesByNameFuzzy(String name) {
+        return searchByFieldContains("name", name);
+    }
+
+    public List<Games> searchGamesByDeveloper(String developer) {
+        return searchByFieldContains("developer", developer);
+    }
+
+    public List<Games> searchGamesByPublisher(String publisher) {
+        return searchByFieldContains("publisher", publisher);
+    }
+
+    public List<Games> searchGamesByTags(String tag) {
+        return searchByFieldContains("tags", tag);
+    }
+
+    /**
+     * Core helper: partial/contains search on a single field.
+     * 1) Tries wildcard on field.keyword (ideal for contains).
+     * 2) If the keyword subfield doesn't exist, falls back to the base field.
+     * Uses case-insensitive matching.
+     */
+    private List<Games> searchByFieldContains(String field, String value) {
+        if (value == null || value.isBlank()) {
+            return Collections.emptyList();
+        }
+
+        String needle = value.toLowerCase(Locale.ROOT).trim();
+        String keywordField = field + ".keyword";
+
+        // First attempt: wildcard on keyword subfield
+        try {
+            return runWildcardSearch(keywordField, needle, DEFAULT_SIZE);
+        } catch (ElasticsearchException ex) {
+            // Fall back if keyword subfield is missing or incompatible
+            // (e.g., "field [name.keyword] not found")
+            return fallbackWildcardOnBaseField(field, needle);
+        } catch (IOException io) {
+            io.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Games> fallbackWildcardOnBaseField(String baseField, String needle) {
+        try {
+            return runWildcardSearch(baseField, needle, DEFAULT_SIZE);
+        } catch (Exception e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    private List<Games> runWildcardSearch(String fieldForQuery, String needle, int size) throws IOException {
+        Query q = WildcardQuery.of(w -> w
+            .field(fieldForQuery)
+            .wildcard("*" + needle + "*")
+            .caseInsensitive(true)
+        )._toQuery();
+
+        SearchResponse<Games> response = elasticsearchClient.search(s -> s
+            .index(INDEX_NAME)
+            .size(size)
+            .query(q), Games.class);
+
+        return response.hits().hits().stream()
+            .map(Hit::source)
+            .collect(Collectors.toList());
+    }
+}
+
+File: src/main/java/com/example/elastic/services/JobsService.java
+--------------------------------------------------------------------------------
+package com.example.elastic.services;
+
+import co.elastic.clients.elasticsearch.ElasticsearchClient;
+import co.elastic.clients.elasticsearch._types.ElasticsearchException;
+import co.elastic.clients.elasticsearch._types.query_dsl.BoolQuery;
+import co.elastic.clients.elasticsearch._types.query_dsl.MatchQuery;
+import co.elastic.clients.elasticsearch._types.query_dsl.Query;
+import co.elastic.clients.elasticsearch._types.query_dsl.WildcardQuery;
+import co.elastic.clients.elasticsearch.core.IndexRequest;
+import co.elastic.clients.elasticsearch.core.IndexResponse;
+import co.elastic.clients.elasticsearch.core.SearchRequest;
+import co.elastic.clients.elasticsearch.core.SearchResponse;
+import co.elastic.clients.elasticsearch.core.search.Hit;
+import com.example.elastic.entities.Jobs;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+import java.util.Locale;
+import java.util.stream.Collectors;
+
+@Service
+public class JobsService {
+
+    private static final String INDEX_NAME = "jobs";
+    private static final int DEFAULT_SIZE = 200;
+
+    private final ElasticsearchClient elasticsearchClient;
+
+    @Autowired
+    public JobsService(ElasticsearchClient elasticsearchClient) {
+        this.elasticsearchClient = elasticsearchClient;
+    }
+
+    /* -------------------- CRUD -------------------- */
+
+    public String saveJob(Jobs job) {
+        try {
+            IndexRequest<Jobs> request = IndexRequest.of(i -> i
+                .index(INDEX_NAME)
+                .document(job)
+            );
+            IndexResponse response = elasticsearchClient.index(request);
+            return response.id();
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to save job to Elasticsearch", e);
+        }
+    }
+
+    public List<Jobs> getAllJobs() {
+        try {
+            SearchRequest request = SearchRequest.of(s -> s
+                .index(INDEX_NAME)
+                .size(DEFAULT_SIZE)
+                .query(q -> q.matchAll(m -> m))
+            );
+            SearchResponse<Jobs> response = elasticsearchClient.search(request, Jobs.class);
+            return response.hits().hits().stream()
+                .map(Hit::source)
+                .collect(Collectors.toList());
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    /* -------------------- PARTIAL + FUZZY SEARCH -------------------- */
+    // Each method below performs CONTAINS (wildcard) + FUZZY (typo tolerant).
+
+    public List<Jobs> searchJobsByTitle(String title) {
+        return searchByFieldPartialAndFuzzy("title", title);
+    }
+
+    public List<Jobs> searchJobsByCompany(String company) {
+        return searchByFieldPartialAndFuzzy("company", company);
+    }
+
+    public List<Jobs> searchJobsByLocation(String location) {
+        return searchByFieldPartialAndFuzzy("location", location);
+    }
+
+    public List<Jobs> searchJobsByTag(String tag) {
+        return searchByFieldPartialAndFuzzy("tags", tag);
+    }
+
+    /* -------- Optional: fuzzy-only endpoints if you still need them -------- */
+    public List<Jobs> searchJobsByTitleFuzzy(String title) {
+        return searchByFieldFuzzyOnly("title", title);
+    }
+
+    public List<Jobs> searchJobsByCompanyFuzzy(String company) {
+        return searchByFieldFuzzyOnly("company", company);
+    }
+
+    public List<Jobs> searchJobsByLocationFuzzy(String location) {
+        return searchByFieldFuzzyOnly("location", location);
+    }
+
+    public List<Jobs> searchJobsByTagFuzzy(String tag) {
+        return searchByFieldFuzzyOnly("tags", tag);
+    }
+
+    /* -------------------- Helpers -------------------- */
+
+    /**
+     * Combined query: wildcard contains (case-insensitive) OR fuzzy match.
+     * Tries field.keyword first (ideal); if missing, falls back to base field.
+     */
+    private List<Jobs> searchByFieldPartialAndFuzzy(String field, String value) {
+        if (value == null || value.isBlank()) return Collections.emptyList();
+
+        String needleLower = value.toLowerCase(Locale.ROOT).trim();
+        String keywordField = field + ".keyword";
+
+        try {
+            Query q = combineWildcardAndFuzzy(keywordField, field, needleLower, value);
+            return runSearch(q, DEFAULT_SIZE);
+        } catch (ElasticsearchException e) {
+            // e.g., keyword subfield missing -> fall back to base field for wildcard
+            Query q = combineWildcardAndFuzzy(field, field, needleLower, value);
+            return safeRunSearch(q, DEFAULT_SIZE);
+        } catch (IOException io) {
+            io.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    /** Fuzzy-only helper (kept for parity). */
+    private List<Jobs> searchByFieldFuzzyOnly(String field, String value) {
+        if (value == null || value.isBlank()) return Collections.emptyList();
+        try {
+            Query fuzzy = MatchQuery.of(m -> m
+                .field(field)
+                .query(value)
+                .fuzziness("AUTO")
+            )._toQuery();
+            return runSearch(fuzzy, DEFAULT_SIZE);
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+
+    private Query combineWildcardAndFuzzy(String fieldForWildcard, String fieldForFuzzy, String lowerNeedle, String rawNeedle) {
+        Query wildcard = WildcardQuery.of(w -> w
+            .field(fieldForWildcard)
+            .wildcard("*" + lowerNeedle + "*")
+            .caseInsensitive(true)
+        )._toQuery();
+
+        Query fuzzy = MatchQuery.of(m -> m
+            .field(fieldForFuzzy)
+            .query(rawNeedle)
+            .fuzziness("AUTO")
+        )._toQuery();
+
+        return BoolQuery.of(b -> b
+            .should(wildcard)
+            .should(fuzzy)
+            .minimumShouldMatch("1")
+        )._toQuery();
+    }
+
+    private List<Jobs> runSearch(Query q, int size) throws IOException {
+        SearchResponse<Jobs> response = elasticsearchClient.search(s -> s
+            .index(INDEX_NAME)
+            .size(size)
+            .query(q), Jobs.class);
+        return response.hits().hits().stream().map(Hit::source).collect(Collectors.toList());
+    }
+
+    private List<Jobs> safeRunSearch(Query q, int size) {
+        try {
+            return runSearch(q, size);
+        } catch (IOException e) {
+            e.printStackTrace();
+            return Collections.emptyList();
+        }
+    }
+}
+
+
+================================================================================
+END OF COMPLETE SOURCE CODE
+================================================================================

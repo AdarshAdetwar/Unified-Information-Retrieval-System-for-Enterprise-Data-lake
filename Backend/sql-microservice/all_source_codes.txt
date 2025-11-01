@@ -1,0 +1,413 @@
+==============================
+FILE: src/main/java/com/example/sql/SqlMicroserviceApplication.java
+==============================
+package com.example.sql;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.cloud.netflix.eureka.EnableEurekaClient;
+
+@SpringBootApplication
+@EnableEurekaClient
+public class SqlMicroserviceApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(SqlMicroserviceApplication.class, args);
+    }
+}
+
+==============================
+FILE: src/main/resources/application.properties
+==============================
+spring.application.name=sql-microservice
+
+# Server port for SQL
+server.port=8082
+
+# MySQL DB connection
+spring.datasource.url=jdbc:mysql://localhost:3306/stack_db
+spring.datasource.username=root
+spring.datasource.password=Adarsh@2003
+spring.datasource.driver-class-name=com.mysql.cj.jdbc.Driver
+
+# JPA Hibernate settings
+spring.jpa.hibernate.ddl-auto=none
+spring.jpa.show-sql=true
+spring.jpa.properties.hibernate.dialect=org.hibernate.dialect.MySQL8Dialect
+
+# Eureka client settings
+eureka.client.register-with-eureka=true
+eureka.client.fetch-registry=true
+eureka.client.service-url.defaultZone=http://10.79.184.24:8761/eureka
+eureka.instance.prefer-ip-address=true
+eureka.instance.ip-address=10.79.184.155
+
+==============================
+FILE: src/main/java/com/example/sql/controllers/SearchController.java
+==============================
+package com.example.sql.controllers;
+
+import com.example.sql.entities.*;
+import com.example.sql.repositories.*;
+
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.*;
+import java.util.stream.Collectors;
+
+@CrossOrigin(origins = "*")
+@RestController
+@RequestMapping("/api/search")
+public class SearchController {
+
+    @Autowired
+    private MyntraProductRepository myntraRepo;
+
+    @Autowired
+    private SnapdealProductRepository snapdealRepo;
+
+    @Autowired
+    private StackOverflowQuestionRepository stackRepo;
+
+    @Autowired
+    private W3schoolRepository w3schoolRepo;
+
+    @GetMapping
+    public ResponseEntity<?> unifiedSearch(@RequestParam String query,
+                                           @RequestParam(required = false) Integer limit) {
+        try {
+            Set<Map<String, Object>> resultsSet = new LinkedHashSet<>();
+
+            if ("*".equals(query)) {
+                addResults(resultsSet, myntraRepo.findAll(), "myntra");
+                addResults(resultsSet, snapdealRepo.findAll(), "snapdeal");
+                addResults(resultsSet, stackRepo.findAll(), "stackoverflow");
+                addResults(resultsSet, w3schoolRepo.findAll(), "w3school");
+            } else {
+                String[] tokens = query.toLowerCase().split("\\s+");
+                for (String token : tokens) {
+                    addResults(resultsSet, myntraRepo.searchInAllFields(token), "myntra");
+                    addResults(resultsSet, snapdealRepo.searchInAllFields(token), "snapdeal");
+                    addResults(resultsSet, stackRepo.searchInAllFields(token), "stackoverflow");
+                    addResults(resultsSet, w3schoolRepo.searchInAllFields(token), "w3school");
+                }
+            }
+
+            List<Map<String, Object>> results = new ArrayList<>(resultsSet);
+
+            results.sort((a, b) -> {
+                if ("stackoverflow".equals(a.get("source")) && "stackoverflow".equals(b.get("source"))) {
+                    Integer votesA = (Integer) a.getOrDefault("votes", 0);
+                    Integer votesB = (Integer) b.getOrDefault("votes", 0);
+                    return votesB.compareTo(votesA);
+                }
+                return 0;
+            });
+
+            if (limit != null) {
+                results = results.stream().limit(limit).toList();
+            }
+
+            return ResponseEntity.ok(results);
+
+        } catch (Exception e) {
+            return ResponseEntity.internalServerError().body(Map.of(
+                    "error", "Search failed",
+                    "message", e.getMessage()
+            ));
+        }
+    }
+
+    private void addResults(Set<Map<String, Object>> results, List<?> items, String source) {
+        if (items == null) return;
+
+        for (Object item : items) {
+            Map<String, Object> result = new HashMap<>();
+            result.put("source", source);
+
+            if (item instanceof MyntraProduct p) {
+                result.put("id", p.getId());
+                result.put("title", p.getTitle());
+                result.put("description", p.getDescription());
+                result.put("price", p.getPrice());
+                result.put("link", p.getLink());
+                result.put("scraped_at", p.getScraped_at());
+            } else if (item instanceof SnapdealProduct p) {
+                result.put("id", p.getId());
+                result.put("title", p.getTitle());
+                result.put("description", p.getDescription());
+                result.put("price", p.getPrice());
+                result.put("link", p.getLink());
+                result.put("scraped_at", p.getScraped_at());
+            } else if (item instanceof StackOverflow q) {
+                result.put("id", q.getId());
+                result.put("title", q.getTitle());
+                result.put("description", q.getDescription());
+                result.put("link", q.getLink());
+                result.put("votes", q.getVotes());
+                result.put("tags", q.getTags());
+            } else if (item instanceof W3school t) {
+                result.put("id", t.getId());
+                result.put("title", t.getTitle());
+                result.put("description", t.getDescription());
+                result.put("link", t.getLink());
+            }
+
+            results.add(result);
+        }
+    }
+}
+
+==============================
+FILE: src/main/java/com/example/sql/entities/MyntraProduct.java
+==============================
+package com.example.sql.entities;
+
+import java.time.LocalDateTime;
+
+import javax.persistence.*;
+
+@Entity
+@Table(name = "myntra_products")
+public class MyntraProduct {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    private String title;
+    private String price;
+
+    @Column(columnDefinition = "TEXT")
+    private String link;
+
+    private LocalDateTime scraped_at;
+
+    @Column(columnDefinition = "TEXT")
+    private String description;
+
+    // Getters and Setters
+    public Integer getId() { return id; }
+    public void setId(Integer id) { this.id = id; }
+
+    public String getTitle() { return title; }
+    public void setTitle(String title) { this.title = title; }
+
+    public String getPrice() { return price; }
+    public void setPrice(String price) { this.price = price; }
+
+    public String getLink() { return link; }
+    public void setLink(String link) { this.link = link; }
+
+    public LocalDateTime getScraped_at() { return scraped_at; }
+    public void setScraped_at(LocalDateTime scraped_at) { this.scraped_at = scraped_at; }
+
+    public String getDescription() { return description; }
+    public void setDescription(String description) { this.description = description; }
+}
+
+==============================
+FILE: src/main/java/com/example/sql/entities/SnapdealProduct.java
+==============================
+package com.example.sql.entities;
+
+import java.time.LocalDateTime;
+
+import javax.persistence.*;
+
+@Entity
+@Table(name = "snapdeal_products")
+public class SnapdealProduct {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    private String title;
+    private String price;
+    private String link;
+    private LocalDateTime scraped_at;
+
+    @Column(columnDefinition = "TEXT")
+    private String description;
+
+    // Getters and Setters
+    public Integer getId() { return id; }
+    public void setId(Integer id) { this.id = id; }
+
+    public String getTitle() { return title; }
+    public void setTitle(String title) { this.title = title; }
+
+    public String getPrice() { return price; }
+    public void setPrice(String price) { this.price = price; }
+
+    public String getLink() { return link; }
+    public void setLink(String link) { this.link = link; }
+
+    public LocalDateTime getScraped_at() { return scraped_at; }
+    public void setScraped_at(LocalDateTime scraped_at) { this.scraped_at = scraped_at; }
+
+    public String getDescription() { return description; }
+    public void setDescription(String description) { this.description = description; }
+}
+
+==============================
+FILE: src/main/java/com/example/sql/entities/StackOverflow.java
+==============================
+package com.example.sql.entities;
+
+import javax.persistence.*;
+
+@Entity
+@Table(name = "stack_overflow_questions")
+public class StackOverflow {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    private String title;
+    private String link;
+    private Integer votes;
+    private String tags;
+    private String description;
+
+    // Getters and Setters
+    public Integer getId() { return id; }
+    public void setId(Integer id) { this.id = id; }
+
+    public String getTitle() { return title; }
+    public void setTitle(String title) { this.title = title; }
+
+    public String getLink() { return link; }
+    public void setLink(String link) { this.link = link; }
+
+    public Integer getVotes() { return votes; }
+    public void setVotes(Integer votes) { this.votes = votes; }
+
+    public String getTags() { return tags; }
+    public void setTags(String tags) { this.tags = tags; }
+
+    public String getDescription() { return description; }
+    public void setDescription(String description) { this.description = description; }
+}
+
+==============================
+FILE: src/main/java/com/example/sql/entities/W3school.java
+==============================
+package com.example.sql.entities;
+
+import javax.persistence.*;
+
+@Entity
+@Table(name = "w3schools_tutorials")
+public class W3school {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Integer id;
+
+    private String title;
+    private String link;
+    private String description;
+
+    // Getters and Setters
+    public Integer getId() { return id; }
+    public void setId(Integer id) { this.id = id; }
+
+    public String getTitle() { return title; }
+    public void setTitle(String title) { this.title = title; }
+
+    public String getLink() { return link; }
+    public void setLink(String link) { this.link = link; }
+    
+    public String getDescription() {
+        return description;
+    }
+    public void setDescription(String description) {
+        this.description = description;
+    }
+}
+
+==============================
+FILE: src/main/java/com/example/sql/repositories/MyntraProductRepository.java
+==============================
+package com.example.sql.repositories;
+
+import com.example.sql.entities.MyntraProduct;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.List;
+
+public interface MyntraProductRepository extends JpaRepository<MyntraProduct, Integer> {
+
+    @Query("SELECT m FROM MyntraProduct m WHERE " +
+           "LOWER(m.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(m.description) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(m.link) LIKE LOWER(CONCAT('%', :keyword, '%'))")
+    List<MyntraProduct> searchInAllFields(@Param("keyword") String keyword);
+}
+
+==============================
+FILE: src/main/java/com/example/sql/repositories/SnapdealProductRepository.java
+==============================
+package com.example.sql.repositories;
+
+import com.example.sql.entities.SnapdealProduct;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.List;
+
+public interface SnapdealProductRepository extends JpaRepository<SnapdealProduct, Integer> {
+
+    @Query("SELECT s FROM SnapdealProduct s WHERE " +
+           "LOWER(s.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(s.description) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(s.link) LIKE LOWER(CONCAT('%', :keyword, '%'))")
+    List<SnapdealProduct> searchInAllFields(@Param("keyword") String keyword);
+}
+
+==============================
+FILE: src/main/java/com/example/sql/repositories/StackOverflowQuestionRepository.java
+==============================
+package com.example.sql.repositories;
+
+import com.example.sql.entities.StackOverflow;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.List;
+
+public interface StackOverflowQuestionRepository extends JpaRepository<StackOverflow, Integer> {
+
+    @Query("SELECT s FROM StackOverflow s WHERE " +
+           "LOWER(s.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(s.description) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(s.link) LIKE LOWER(CONCAT('%', :keyword, '%'))")
+    List<StackOverflow> searchInAllFields(@Param("keyword") String keyword);
+}
+
+==============================
+FILE: src/main/java/com/example/sql/repositories/W3schoolRepository.java
+==============================
+package com.example.sql.repositories;
+
+import com.example.sql.entities.W3school;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+
+import java.util.List;
+
+public interface W3schoolRepository extends JpaRepository<W3school, Integer> {
+
+    @Query("SELECT w FROM W3school w WHERE " +
+           "LOWER(w.title) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(w.description) LIKE LOWER(CONCAT('%', :keyword, '%')) OR " +
+           "LOWER(w.link) LIKE LOWER(CONCAT('%', :keyword, '%'))")
+    List<W3school> searchInAllFields(@Param("keyword") String keyword);
+}

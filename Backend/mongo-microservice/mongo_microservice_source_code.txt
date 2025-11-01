@@ -1,0 +1,150 @@
+=================== MongoMicroserviceApplication.java ===================
+package com.example.mongo;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class MongoMicroserviceApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(MongoMicroserviceApplication.class, args);
+    }
+}
+
+=================== SearchController.java ===================
+package com.example.mongo.controller;
+
+import com.example.mongo.model.MongoDocument;
+import com.example.mongo.service.MongoSearchService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.List;
+
+@RestController
+@RequestMapping("/api")
+@CrossOrigin(origins = "*")
+public class SearchController {
+
+    @Autowired
+    private MongoSearchService mongoSearchService;
+
+    @GetMapping("/search")
+    public List<MongoDocument> search(@RequestParam("query") String query) {
+        return mongoSearchService.search(query);
+    }
+}
+
+=================== MongoDocument.java ===================
+package com.example.mongo.model;
+
+import lombok.AllArgsConstructor;
+import lombok.Data;
+import lombok.NoArgsConstructor;
+import org.springframework.data.annotation.Id;
+import org.springframework.data.mongodb.core.mapping.Document;
+
+import java.util.Date;
+import java.util.Map;
+
+@Data
+@NoArgsConstructor
+@AllArgsConstructor
+@Document
+public class MongoDocument {
+    @Id
+    private String id;
+
+    private Date timestamp;
+    private String source;
+
+    // Holds all other dynamic fields from MongoDB
+    private Map<String, Object> fields;
+}
+
+=================== MongoSearchService.java ===================
+package com.example.mongo.service;
+
+import com.example.mongo.model.MongoDocument;
+import org.bson.Document;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Criteria;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+
+@Service
+public class MongoSearchService {
+
+    @Autowired
+    private MongoTemplate mongoTemplate;
+
+    private static final List<String> collections = Arrays.asList(
+        "books", "crypto", "foodfacts", "quotes", "universities"
+    );
+
+    public List<MongoDocument> search(String query) {
+        List<MongoDocument> allResults = new ArrayList<>();
+
+        for (String collection : collections) {
+            Query dbQuery = new Query();
+
+            // Generic search: look in multiple common fields
+            if (query == null || query.isEmpty()) {
+                // Match all documents if query is empty
+                dbQuery.addCriteria(new Criteria());
+            } else {
+                dbQuery.addCriteria(
+                    new Criteria().orOperator(
+                        Criteria.where("title").regex(".*" + query + ".*", "i"),
+                        Criteria.where("text").regex(".*" + query + ".*", "i"),
+                        Criteria.where("name").regex(".*" + query + ".*", "i"),
+                        Criteria.where("symbol").regex(".*" + query + ".*", "i"),
+                        Criteria.where("authors").regex(".*" + query + ".*", "i"),
+                        Criteria.where("brands").regex(".*" + query + ".*", "i"),
+                        Criteria.where("categories").regex(".*" + query + ".*", "i"),
+                        Criteria.where("country").regex(".*" + query + ".*", "i")
+                    )
+                );
+            }
+
+            // Fetch as raw BSON documents
+            List<Document> foundDocs = mongoTemplate.find(dbQuery, Document.class, collection);
+
+            for (Document rawDoc : foundDocs) {
+                MongoDocument mappedDoc = new MongoDocument();
+
+                // Map standard fields
+                if (rawDoc.getObjectId("_id") != null) {
+                    mappedDoc.setId(rawDoc.getObjectId("_id").toString());
+                }
+                if (rawDoc.getDate("timestamp") != null) {
+                    mappedDoc.setTimestamp(rawDoc.getDate("timestamp"));
+                }
+
+                mappedDoc.setSource(collection);
+
+                // Remove system fields before putting into dynamic map
+                rawDoc.remove("_id");
+                rawDoc.remove("timestamp");
+
+                // Store all remaining fields dynamically
+                mappedDoc.setFields(new LinkedHashMap<>(rawDoc));
+
+                allResults.add(mappedDoc);
+            }
+        }
+
+        return allResults;
+    }
+}
+
+=================== application.properties ===================
+spring.application.name=mongo-microservice
+server.port=8083
+
+spring.data.mongodb.database=scraper_db
+spring.data.mongodb.host=localhost
+spring.data.mongodb.port=27017

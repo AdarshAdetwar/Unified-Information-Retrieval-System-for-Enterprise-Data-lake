@@ -1,0 +1,344 @@
+package com.example.aggregator;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class AggregatorServiceApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(AggregatorServiceApplication.class, args);
+    }
+}
+
+
+
+
+package com.example.aggregator.config;
+
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+
+import java.util.*;
+
+@Configuration
+public class WordMappingConfig {
+
+    @Bean
+    public Map<String, List<String>> synonymMap() {
+        Map<String, List<String>> map = new HashMap<>();
+        map.put("revenue", Arrays.asList("revenue", "sales", "income"));
+        map.put("java", Arrays.asList("java", "jdk", "jvm", "spring"));
+        map.put("laptop", Arrays.asList("laptop", "notebook", "ultrabook"));
+        return map;
+    }
+}
+
+
+
+package com.example.aggregator.controller;
+
+import com.example.aggregator.model.SearchResult;
+import com.example.aggregator.service.AggregatorService;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api")
+@CrossOrigin(origins = "http://localhost:5173")
+public class AggregatorController {
+
+    @Autowired
+    private AggregatorService aggregatorService;
+
+    @GetMapping("/unified-search")
+    public Map<String, Object> unifiedSearch(@RequestParam String q) {
+        List<SearchResult> results = aggregatorService.aggregateSearch(q);
+        Map<String, Integer> sourceCounts = new HashMap<>();
+        Map<String, Map<String, Integer>> subsourceCounts = new HashMap<>();
+        
+        sourceCounts.put("solr", 0);
+        sourceCounts.put("mysql", 0);
+        sourceCounts.put("mongodb", 0);
+        sourceCounts.put("elasticsearch", 0);
+
+        for (SearchResult result : results) {
+            String source = result.getSource();
+            String subsource = result.getSubsource();
+
+            // --- TEMPORARY DEBUGGING CODE ---
+            System.out.println("Processing result. Source: " + source + ", Subsource: " + subsource);
+
+            // Update source count
+            sourceCounts.put(source, sourceCounts.getOrDefault(source, 0) + 1);
+
+            // This is the 'if' statement from the previous fix
+            if (subsource != null && !subsource.isEmpty() && !"unknown".equalsIgnoreCase(subsource)) {
+                
+                // --- TEMPORARY DEBUGGING CODE ---
+                System.out.println("  -> Counting valid subsource: " + subsource);
+
+                subsourceCounts.putIfAbsent(source, new HashMap<>());
+                Map<String, Integer> subCounts = subsourceCounts.get(source);
+                subCounts.put(subsource, subCounts.getOrDefault(subsource, 0) + 1);
+            }
+        }
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("results", results);
+        response.put("sourceCounts", sourceCounts);
+        response.put("subsourceCounts", subsourceCounts);
+        return response;
+    }
+}
+
+
+
+
+package com.example.aggregator.model;
+
+import com.fasterxml.jackson.annotation.JsonInclude;
+
+@JsonInclude(JsonInclude.Include.NON_NULL)
+public class SearchResult {
+
+    private String id;           // NEW: Unique ID
+    private String title;
+    private String url;
+    private double score;
+    private String timestamp;
+    private String source;     // solr, mysql, etc.
+    private String subsource;  // movies, reddit, etc.
+    private String description;
+    private String price;
+    private String tags;
+    private Integer votes;
+
+    // Getters and Setters
+    public String getId() { return id; }
+    public void setId(String id) { this.id = id; }
+
+    public String getTitle() { return title; }
+    public void setTitle(String title) { this.title = title; }
+
+    public String getUrl() { return url; }
+    public void setUrl(String url) { this.url = url; }
+
+    public double getScore() { return score; }
+    public void setScore(double score) { this.score = score; }
+
+    public String getTimestamp() { return timestamp; }
+    public void setTimestamp(String timestamp) { this.timestamp = timestamp; }
+
+    public String getSource() { return source; }
+    public void setSource(String source) { this.source = source; }
+
+    public String getSubsource() { return subsource; }
+    public void setSubsource(String subsource) { this.subsource = subsource; }
+
+    public String getDescription() { return description; }
+    public void setDescription(String description) { this.description = description; }
+
+    public String getPrice() { return price; }
+    public void setPrice(String price) { this.price = price; }
+
+    public String getTags() { return tags; }
+    public void setTags(String tags) { this.tags = tags; }
+
+    public Integer getVotes() { return votes; }
+    public void setVotes(Integer votes) { this.votes = votes; }
+}
+
+
+package com.example.aggregator.service;
+
+import com.example.aggregator.model.SearchResult;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
+import org.springframework.http.HttpMethod;
+import org.springframework.http.ResponseEntity;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestTemplate;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+
+@Service
+public class AggregatorService {
+
+    @Value("${data.services.solr}")  private String solrServiceUrl;
+    @Value("${data.services.mysql}") private String mysqlServiceUrl;
+    @Value("${data.services.mongo}") private String mongoServiceUrl;
+
+    @Autowired private Map<String, List<String>> synonymMap;
+
+    private final RestTemplate rest = new RestTemplate();
+
+    /** ----------------------------------------------------------------
+     *  Unified search – returns the FULL combined list (no pagination)
+     *  ---------------------------------------------------------------- */
+    public Map<String, Object> unifiedSearch(String query, String sort) {
+
+        if ("*".equals(query)) query = "";
+        String expanded = expandQuery(query);
+
+        List<SearchResult>                      all      = new ArrayList<>();
+        Map<String,Integer>                     sources  = new HashMap<>();
+        Map<String,Map<String,Integer>>         subs     = new HashMap<>();
+
+        merge(all, sources, subs, fetch(solrServiceUrl  + "/api/search?query=" + enc(expanded), "solr"));
+        merge(all, sources, subs, fetch(mysqlServiceUrl + "/api/search?query=" + enc(expanded), "mysql"));
+        merge(all, sources, subs, fetch(mongoServiceUrl + "/api/search?query=" + enc(expanded), "mongo"));
+
+        sortResults(all, sort);
+
+        Map<String,Object> res = new HashMap<>();
+        res.put("results",          all);
+        res.put("totalItems",       all.size());
+        res.put("sourceCounts",     sources);
+        res.put("subsourceCounts",  subs);
+        return res;
+    }
+
+    /* ====================================================================== */
+    /* ============================  helpers  =============================== */
+    /* ====================================================================== */
+
+    private List<SearchResult> fetch(String url, String src) {
+        try {
+            ResponseEntity<List<Map<String,Object>>> rsp = rest.exchange(
+                    url, HttpMethod.GET, null, new ParameterizedTypeReference<>() {});
+            List<Map<String,Object>> docs = rsp.getBody();
+            if (docs == null) return Collections.emptyList();
+
+            Set<String> seenIds = new HashSet<>();       // 🔸 de-dupe within this batch
+            List<SearchResult> out = new ArrayList<>();
+
+            for (Map<String,Object> item : docs) {
+                /* ---------- core fields ---------- */
+                String sub = String.valueOf(item.getOrDefault("source", src)).toLowerCase();
+                String rawId = String.valueOf(item.getOrDefault("id", UUID.randomUUID()));
+
+                SearchResult r = new SearchResult();
+                r.setSource(src);
+                r.setSubsource(sub);
+
+                // 🔸 globally-unique React key … e.g. mysql-snapdeal-40
+                r.setId(src + "-" + sub + "-" + rawId);
+
+                r.setTitle(String.valueOf(
+                        item.getOrDefault("title",
+                        item.getOrDefault("name", "No Title"))));
+
+                r.setDescription(String.valueOf(
+                        item.getOrDefault("description",
+                        item.getOrDefault("summary",
+                        item.getOrDefault("plot", "")))));
+
+                r.setUrl(String.valueOf(item.getOrDefault("url",
+                        item.getOrDefault("link", ""))));
+
+                r.setTimestamp(String.valueOf(item.getOrDefault("timestamp", "")));
+
+                if (item.get("votes") instanceof Number v) r.setVotes(v.intValue());
+                if (item.get("price") != null) r.setPrice(item.get("price").toString());
+                if (item.get("tags")  != null) r.setTags (item.get("tags").toString());
+
+                /* ---------- Mongo custom tweaks ---------- */
+                if ("mongo".equals(src) && item.get("fields") instanceof Map<?,?> fMap) {
+                    r = Formatter.mongo(r, (Map<String,Object>) fMap);
+                }
+
+                if (seenIds.add(r.getId())) out.add(r);  // keep only first occurrence
+            }
+            return out;
+
+        } catch (Exception ex) {
+            System.out.println("Aggregator fetch error from " + src + ": " + ex.getMessage());
+            return Collections.emptyList();
+        }
+    }
+
+    private void merge(List<SearchResult> bucket,
+                       Map<String,Integer> sCount,
+                       Map<String,Map<String,Integer>> ssCount,
+                       List<SearchResult> incoming) {
+
+        bucket.addAll(incoming);
+        for (SearchResult r : incoming) {
+            sCount.merge(r.getSource(), 1, Integer::sum);
+            ssCount
+                .computeIfAbsent(r.getSource(), k -> new HashMap<>())
+                .merge(r.getSubsource(), 1, Integer::sum);
+        }
+    }
+
+    private void sortResults(List<SearchResult> list, String sort) {
+        switch (sort.toLowerCase()) {
+            case "date-desc" -> list.sort(Comparator.comparing(
+                    SearchResult::getTimestamp, Comparator.nullsLast(Comparator.reverseOrder())));
+            case "date-asc"  -> list.sort(Comparator.comparing(
+                    SearchResult::getTimestamp, Comparator.nullsLast(Comparator.naturalOrder())));
+            case "popularity"-> list.sort(Comparator.comparing(
+                    SearchResult::getVotes, Comparator.nullsLast(Comparator.reverseOrder())));
+            default -> {/* relevance / service order */}
+        }
+    }
+
+    private String enc(String s) { return URLEncoder.encode(s, StandardCharsets.UTF_8); }
+
+    private String expandQuery(String q) {
+        List<String> tokens = List.of(q.toLowerCase().split("\\s+"));
+        List<String> expanded = new ArrayList<>(tokens);
+        tokens.forEach(tok -> expanded.addAll(synonymMap.getOrDefault(tok, List.of())));
+        return String.join(" ", expanded);
+    }
+
+    /* ---------- formatter helper for Mongo ---------- */
+    private static class Formatter {
+        static SearchResult mongo(SearchResult r, Map<String,Object> f) {
+            switch (r.getSubsource()) {
+                case "books" -> {
+                    r.setTitle(String.valueOf(f.getOrDefault("title","Book")));
+                    r.setDescription("Author: " + f.getOrDefault("author","N/A"));
+                }
+                case "quotes" -> {
+                    r.setTitle("Quote");
+                    r.setDescription(String.valueOf(f.getOrDefault("text","")) +
+                                     "\nBy: " + f.getOrDefault("author",""));
+                }
+                case "crypto" -> {
+                    r.setTitle(String.valueOf(f.getOrDefault("name","Coin")));
+                    r.setDescription("Symbol: " + f.getOrDefault("symbol","") +
+                                     "\nPrice: " + f.getOrDefault("price",""));
+                }
+                case "foodfacts" -> {
+                    r.setTitle(String.valueOf(f.getOrDefault("name","Food")));
+                    r.setDescription("Brands: " + f.getOrDefault("brands",""));
+                }
+                case "universities" -> {
+                    r.setTitle(String.valueOf(f.getOrDefault("name","University")));
+                    r.setDescription("Country: " + f.getOrDefault("country",""));
+                }
+            }
+            return r;
+        }
+    }
+}
+
+
+
+# Correct URLs for services
+data.services.solr=http://localhost:8081
+data.services.mysql=http://localhost:8082
+data.services.mongodb=http://localhost:8083
+data.services.elasticsearch=http://localhost:8084
+
+# Aggregator server port
+server.port=8080
